@@ -42,6 +42,10 @@ interface Props {
  * Plans the best order for a rider's deliveries (Google road route when available, otherwise a
  * straight-line estimate), shows it on a map and lets the manager reorder before assigning.
  */
+/** How long to wait for Google Maps to load, and for Google to plan the route, before using the built-in estimate. */
+const MAPS_LOAD_WAIT_MS = 6_000;
+const PLAN_TIMEOUT_MS = 10_000;
+
 export const RoutePlanPanel = ({ parcels, station, onChange }: Props) => {
     const stops: PlanStop[] = useMemo(
         () => parcels
@@ -80,19 +84,44 @@ export const RoutePlanPanel = ({ parcels, station, onChange }: Props) => {
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [unpinned, parcels]);
 
+    // Each planning run gets a number, so a slow earlier run can't overwrite a newer one.
+    const run = useRef(0);
     const optimise = useCallback(async () => {
+        const mine = ++run.current;
         setBusy(true);
         report(null);
-        const r = await planRoute(stops, { start, end: start, directionsService: directions.current ?? undefined });
-        setNote(r.fallbackReason);
-        report(r.plan);
-        setBusy(false);
+        const opts = { start, end: start };
+        try {
+            // Google can be slow or never answer: after a few seconds, use the built-in estimate instead.
+            const r = await Promise.race([
+                planRoute(stops, { ...opts, directionsService: directions.current ?? undefined }),
+                new Promise<never>((_, reject) => setTimeout(() => reject(new Error("timeout")), PLAN_TIMEOUT_MS)),
+            ]).catch(async (e) => {
+                const est = await planRoute(stops, opts);
+                return { ...est, fallbackReason: (e as Error).message === "timeout" ? "Google Maps took too long, so distances are straight-line estimates." : est.fallbackReason };
+            });
+            if (mine !== run.current) return;
+            setNote(r.fallbackReason);
+            report(r.plan);
+        } catch (e) {
+            // Planning failed altogether. The parcels can still be assigned, in the order selected.
+            console.error("Route planning failed:", e);
+            if (mine !== run.current) return;
+            setNote("Couldn't plan a route. You can still assign; the rider gets the parcels in the order selected.");
+            report(null);
+        } finally {
+            if (mine === run.current) setBusy(false);
+        }
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [stops, station?.lat, station?.lng]);
 
-    // Load Google (for road distances and the map), then plan.
+    // Load Google (for road distances and the map), then plan. If Google is slow to load, plan
+    // without it after a few seconds rather than keep the manager waiting.
     useEffect(() => {
         let cancelled = false;
+        let planned = false;
+        const planOnce = () => { if (!cancelled && !planned) { planned = true; optimise(); } };
+        const slow = setTimeout(planOnce, MAPS_LOAD_WAIT_MS);
         loadGoogleMaps()
             .then(() => {
                 if (cancelled) return;
@@ -104,7 +133,7 @@ export const RoutePlanPanel = ({ parcels, station, onChange }: Props) => {
                 }
             })
             .catch(() => { /* no Google: the estimate is used and the map area explains */ })
-            .finally(() => { if (!cancelled) optimise(); });
+            .finally(() => { clearTimeout(slow); planOnce(); });
         // Key rejected after loading: drop Google and re-plan with the built-in estimate.
         const stop = onGoogleMapsAuthFailure(() => {
             if (cancelled) return;
@@ -113,7 +142,7 @@ export const RoutePlanPanel = ({ parcels, station, onChange }: Props) => {
             setMapReady(false);
             optimise();
         });
-        return () => { cancelled = true; stop(); };
+        return () => { cancelled = true; clearTimeout(slow); stop(); };
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, []);
 
@@ -195,6 +224,10 @@ export const RoutePlanPanel = ({ parcels, station, onChange }: Props) => {
             <div className="flex flex-col min-h-0">
                 {busy ? (
                     <div className="flex items-center gap-2 text-sm text-[#5d5d5d] py-6"><Loader className="w-4 h-4 animate-spin" /> Planning the best route…</div>
+                ) : !plan && note ? (
+                    <p className="flex items-start gap-1.5 text-xs text-amber-800 bg-amber-50 rounded-md px-2 py-1.5">
+                        <AlertTriangle className="w-3.5 h-3.5 mt-px shrink-0" /> {note}
+                    </p>
                 ) : stops.length === 0 ? (
                     <div className="rounded-lg border border-[#e3e3e3] bg-gray-50 p-3">
                         <p className="flex items-center gap-1.5 text-sm font-medium text-neutral-800">

@@ -293,6 +293,8 @@ interface ApiResponse {
     success: boolean;
     message: string;
     data?: any;
+    /** HTTP status of a failed request, when the server answered. */
+    status?: number;
 }
 
 interface Address {
@@ -592,6 +594,7 @@ class FrontdeskService {
             console.error('Assign parcels error:', error);
             return {
                 success: false,
+                status: error.response?.status,
                 message: error.response?.data?.message || 'Failed to assign parcels. Please try again.',
             };
         }

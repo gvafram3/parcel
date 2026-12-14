@@ -398,9 +398,19 @@ export const ParcelSelection = (): JSX.Element => {
             }
 
             const parcelIds = wanted.filter((id) => free.includes(id));
-            const response = await frontdeskService.assignParcelsToRider(
-                selectedRider, parcelIds, routePlan && routePlan.order.length ? toAssignmentPlan(routePlan) : undefined, overrideReason
-            );
+            // The route plan rides along when there is one. A problem with it never stops the assignment.
+            let planToSend: ReturnType<typeof toAssignmentPlan> | undefined;
+            try {
+                planToSend = routePlan && routePlan.order.length ? toAssignmentPlan(routePlan) : undefined;
+            } catch (e) {
+                console.error("Couldn't prepare the route plan; assigning without it:", e);
+            }
+            let response = await frontdeskService.assignParcelsToRider(selectedRider, parcelIds, planToSend, overrideReason);
+            if (!response.success && planToSend && response.status === 400) {
+                // The server refused the request as sent (nothing was assigned). Try once more without the route plan.
+                console.warn("Assignment refused with the route plan; retrying without it:", response.message);
+                response = await frontdeskService.assignParcelsToRider(selectedRider, parcelIds, undefined, overrideReason);
+            }
 
             if (response.success) {
                 parcelIds.forEach((id) => justAssigned.current.add(id));
@@ -415,7 +425,10 @@ export const ParcelSelection = (): JSX.Element => {
                     showToast("The parcels were assigned, though the server reply was slow. Don't assign them again.", "success");
                 } else {
                     showToast(
-                        (response.message || "Failed to assign parcels.") + (nowHeld.length ? ` ${nowHeld.length} of them did get assigned; the list is refreshed.` : " Please try again."),
+                        (response.message || "Failed to assign parcels.") + (nowHeld.length
+                            ? ` ${nowHeld.length} of them did get assigned; the list is refreshed.`
+                            // A refusal (4xx) is a rule, such as a rider who has left: trying again won't help.
+                            : response.status && response.status >= 400 && response.status < 500 ? "" : " Please try again."),
                         "error"
                     );
                 }
@@ -650,13 +663,19 @@ export const ParcelSelection = (): JSX.Element => {
                                         station={station}
                                         onChange={(plan, order) => { setRoutePlan(plan); setAssignOrder(order); }}
                                     />
+                                    {!routePlan && parcelsToPlan.some((p) => p.receiverLatitude != null && p.receiverLongitude != null) && (
+                                        <p className="text-xs text-[#5d5d5d]">
+                                            You don't have to wait for the route: if you assign now, the rider gets the parcels in the order selected.
+                                        </p>
+                                    )}
                                     <div className="flex justify-between gap-3 pt-4 border-t border-[#d1d1d1]">
                                         <Button onClick={() => setRiderStep("rider")} variant="outline" className="border border-[#d1d1d1]">
                                             Back
                                         </Button>
                                         <Button
                                             onClick={handleAssignToRider}
-                                            disabled={isAssigning || (!routePlan && parcelsToPlan.some((p) => p.receiverLatitude != null))}
+                                            // Route planning is a help, never a condition: only an assignment already under way disables this.
+                                            disabled={isAssigning}
                                             className="bg-[#ea690c] text-white hover:bg-[#ea690c]/90 disabled:opacity-50"
                                         >
                                             {isAssigning ? (
